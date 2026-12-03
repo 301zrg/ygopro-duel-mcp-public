@@ -1,0 +1,8 @@
+diff --git a/gframe/game.cpp b/gframe/game.cpp
+--- a/gframe/game.cpp
++++ b/gframe/game.cpp
+@@ -119,3 +119,3 @@ void Game::MainServerLoop() {
+ #else
+-	constexpr unsigned int listen_ip = INADDR_ANY;
++	constexpr unsigned int listen_ip = INADDR_LOOPBACK;
+ #endif
