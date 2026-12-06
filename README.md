@@ -4,7 +4,7 @@
 
 ## Windows 开始使用
 
-1. 下载 `ygopro-duel-mcp-0.1.0-win-x64.zip`，解压到一个固定目录。包里有 Node.js，无需另外安装。
+1. 下载 `ygopro-duel-mcp-0.2.0-win-x64.zip`，解压到一个固定目录。包里有 Node.js，无需另外安装。
 2. 双击 `generate-mcp-config.cmd`。Codex 用户把生成的 `codex-config.toml` 内容追加到 `%USERPROFILE%\.codex\config.toml`。支持 `mcpServers` 的客户端，把 `mcp-config.json` 中的 `ygopro-duel` 条目加入各自的 MCP 配置。Claude Code 的项目配置可用 `.mcp.json`，Gemini CLI 可用用户目录下的 `.gemini/settings.json`。已有配置时合并相应条目，保留原来的内容。重新打开客户端，允许加载你刚添加的 MCP 服务。
 3. 用 706 客户端进入 `121.4.34.71:7911`，建一个普通房。把实际房名填进下面这句话发给 AI。两边准备好后，由玩家按开始。
 
