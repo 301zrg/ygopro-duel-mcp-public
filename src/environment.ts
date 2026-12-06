@@ -3,24 +3,24 @@ import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-const REVISION = "1103-201103-v2";
+const REVISION = "1103-201103-v3";
 const BASE_URL = `https://ocg1103nexus.com/environment/${REVISION}/`;
 // SHA-256 values from this revision's public manifest.
 const LANGUAGES = {
   "zh-CN": [
-    "1312428d46115a71ac09d35a304a7f7452592a08c2d454e0179d9d25452e245d",
+    "a418dcf0f90686e056bd057d5001a783768fe4380745ed99d09204f0f356037f",
     "f387fb5904f9e2c6977470f1240bf2ef68bf1d453b9cffa4b4f7711767a08191",
   ],
   "en-US": [
-    "d2467aab14bce45b43849540bc56574a2d9a4858ab5ea7942d7f7312b419242d",
+    "b6065aae20f9c913b8b10de8690d385c9f4d8aa543dac57f2fd1fef5419974aa",
     "726f9467495e8ed271035d712f2584b6e981539690cbf4237f50229d9b0bc823",
   ],
   "ja-JP": [
-    "944b10f9594dbf6effba2cd3c739d61853f4688ba2ca0fe41bdc2b329ac740dd",
+    "d6b8be0668c531140a9ccad8f7e11f8d490d0ade2d45cbadf19531c2869a3e20",
     "54718ad6eb701f2bbe1ec07fb0a52c09c4378a050a877857af555a1a1c77ef67",
   ],
   "ko-KR": [
-    "6863eadb4b646c78d70e614cdd1464b9e24671833d6d16214dee90780788627e",
+    "28fd0cc6f7c3d811cd2ebdf06fcb09e111898bbd5df3cfd335778fae49a5e082",
     "2e7f725d7a6ba9db978a70cb738559a47de6a6f8e7bad11cc33fc9e1bfa2cf44",
   ],
 };

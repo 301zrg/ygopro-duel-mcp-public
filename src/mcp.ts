@@ -44,7 +44,7 @@ function failure(error: unknown) {
 // Not a parameter: a model given the choice picked 2 s, got 'waiting' back and paid a whole extra turn of thinking per decision.
 // The wait ends the moment a decision arrives, so the full 20 s never slows play.
 const WAIT_MS = 20000;
-const mcp = new McpServer({ name: "ygopro-duel-mcp", version: "0.1.0" }, {
+const mcp = new McpServer({ name: "ygopro-duel-mcp", version: "0.2.0" }, {
   instructions: [
     "You play a Yu-Gi-Oh! duel (OCG, March 2011 card pool, Master Rule 2) as one seat in a YGOPro 706 room.",
     "Loop: join_room once, then wait_decision until status is 'decision'. Read 'board', 'events' (what happened since your last call) and 'prompt'.",
@@ -55,7 +55,7 @@ const mcp = new McpServer({ name: "ygopro-duel-mcp", version: "0.1.0" }, {
     "Whenever you are unsure of the position, or your earlier context was summarized or lost, call get_state with full_board=true (and history_from_turn to re-read what happened, e.g. which cards the opponent searched or revealed) before deciding. It costs no game time beyond the call.",
     "Refs like 'op:mzone:2' name a place: me/op, zone (hand, mzone, szone, grave, banished, extra, deck), index from 0; ':m1' is an Xyz material.",
     "In a best-of-three room 'match' shows the score; between games a side_deck prompt asks for swaps written '<out code>><in code>', or 'keep'. status becomes 'ended' only when the match is over.",
-    "Card texts use the current wording, but every card works as it did in March 2011: errata issued after that do not apply (e.g. no later once-per-turn limits), and old rulings are used. The choices in a prompt are exactly what the engine allows; trust them over the text.",
+    "Cards with substantive post-March 2011 errata are already served with their active 2011 pre-errata text; general 2014 wording changes (e.g. 'until the End Phase' vs 'until the end of this turn') and March 2011 old rulings still apply. The choices in a prompt are exactly what the engine allows; trust them over the text.",
     "At the start of every turn a chain_mode prompt asks how to handle chances to chain this turn: 'all' asks you every time (hides what you hold, costs many decisions); 'default' asks only when one of your cards fits the current timing and passes the rest automatically, like the 706 client's default setting.",
     "Do not stop to ask the user between decisions; the duel has a timer.",
     "Judge every decision yourself from the current position. Do not write scripts, helpers or rules that answer prompts for you: chain_mode 'default' already passes the chances where you hold nothing.",

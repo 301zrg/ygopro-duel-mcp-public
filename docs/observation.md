@@ -15,7 +15,7 @@
 | `events` | 上次取状态以来发生的事，一行一事件，最多 80 行，超出时给 `events_truncated` |
 | `board`、`board_changes` | 第一次给完整局面 `board`；之后只给 `board_changes`，列出相对上次有变化的顶层字段（`phase`、`chain` 等）和各方字段（如 `you.hand`、`opponent.monster_zones`），值为该字段的新全量；完全没变时 `board` 为 `"unchanged"`。`get_state({ full_board: true })` 重新取完整局面。入口 B 每次都给完整局面 |
 | `prompt` | 当前询问，只在 `status` 为 `decision` 时出现 |
-| `new_cards` | 本会话第一次出现的卡的卡文与数据，每张只给一次 |
+| `new_cards` | 本会话第一次出现的卡的卡文与数据，每张只给一次；1103 双段勘误卡自动仅保留 1103 生效段 |
 | `seat`、`host_info` | 只在开局前给出 |
 | `clock` | 最近一次房主报秒（未开计时则不出现） |
 | `match` | 只在比赛模式（BO3）房间出现：`games`、`wins`、`losses`、`draws` 为已结束的局数和战绩，`deck_changed` 表示当前用的卡组是否已换副。比赛模式下 `status` 只在整场结束时变为 `ended`，局间 `result` 是上一局的结果 |

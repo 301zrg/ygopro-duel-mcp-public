@@ -19,6 +19,30 @@ export interface CardData {
   strings: string[];
 }
 
+const DUAL_ACTIVE_HEADERS = [
+  "【1103 生效效果（勘误前）】",
+  "【1103環境適用テキスト（エラッタ前）】",
+  "[1103 Active Text (Pre-Errata)]",
+  "【1103 적용 텍스트(에라타 전)】",
+];
+const DUAL_SEPARATOR = "\n------------------------------\n";
+const LEGACY_ZH_DUAL = /^(?:原始文本[：:]?\n)?([\s\S]+?)\n(?:-{5,}\n)?\d{4}\.\d{2}\.\d{2}\s*更改后[：:]?/;
+
+/** Returns only the active March 2011 text when a card carries a dual pre/post-errata description. */
+export function extractActive1103Text(raw: string): string {
+  const normalized = raw.replaceAll(String.fromCharCode(13), "");
+  for (const header of DUAL_ACTIVE_HEADERS) {
+    const prefix = `${header}\n`;
+    if (normalized.startsWith(prefix)) {
+      const sep = normalized.indexOf(DUAL_SEPARATOR, prefix.length);
+      if (sep !== -1) return normalized.slice(prefix.length, sep).trim();
+    }
+  }
+  const legacy = LEGACY_ZH_DUAL.exec(normalized);
+  if (legacy) return legacy[1].trim();
+  return normalized;
+}
+
 /** Card text and system strings of one environment (cdb plus strings.conf). */
 export class CardLibrary {
   private cache = new Map<number, CardData | null>();
@@ -55,7 +79,7 @@ export class CardLibrary {
       hit = row ? {
         code, ot: Number(row.ot), alias: Number(row.alias), setcode: BigInt(row.setcode as number), type: Number(row.type),
         attack: Number(row.atk), defense: Number(row.def), level: Number(row.level) & 0xff, race: Number(row.race),
-        attribute: Number(row.attribute), name: String(row.name), text: String(row.desc ?? "").replaceAll(String.fromCharCode(13), ""),
+        attribute: Number(row.attribute), name: String(row.name), text: extractActive1103Text(String(row.desc ?? "")),
         strings: Array.from({ length: 16 }, (_, i) => String(row["str" + (i + 1)] ?? "")),
       } : null;
       this.cache.set(code, hit);
