@@ -6,19 +6,19 @@
 
 ## 一次状态
 
-`wait_decision`、`get_state` 和 `submit_decision` 的 `next` 返回同一种结构：
+`wait_decision`、`get_state` 和成功送达的 `submit_decision` 直接返回同一种结构：
 
 | 字段 | 含义 |
 |---|---|
 | `status` | `waiting`（等房主或对方）、`decision`（轮到本席）、`ended`（本局结束）、`closed`（断线或出错，`reason` 写原因）、`unsupported` |
 | `result` | 结束时给出：`winner` 为 `self`／`opponent`／`draw`，`reason` 为胜负原因文字 |
 | `events` | 上次取状态以来发生的事，一行一事件，最多 80 行，超出时给 `events_truncated` |
-| `board`、`board_changes` | 第一次给完整局面 `board`；之后只给 `board_changes`，列出相对上次有变化的顶层字段（`phase`、`chain` 等）和各方字段（如 `you.hand`、`opponent.monster_zones`），值为该字段的新全量；完全没变时 `board` 为 `"unchanged"`。`get_state({ full_board: true })` 重新取完整局面。入口 B 每次都给完整局面 |
-| `prompt` | 当前询问，只在 `status` 为 `decision` 时出现 |
-| `new_cards` | 本会话第一次出现的卡的卡文与数据，每张只给一次；1103 双段勘误卡自动仅保留 1103 生效段 |
-| `seat`、`host_info` | 只在开局前给出 |
-| `clock` | 最近一次房主报秒（未开计时则不出现） |
-| `match` | 只在比赛模式（BO3）房间出现：`games`、`wins`、`losses`、`draws` 为已结束的局数和战绩，`deck_changed` 表示当前用的卡组是否已换副。比赛模式下 `status` 只在整场结束时变为 `ended`，局间 `result` 是上一局的结果 |
+| `board`、`board_changes` | 每局第一次以及每次进入己方主要阶段 1（MCP 紧凑模式下）给局面 `board`（主要阶段刷新时 `you.extra_unchanged` 表示沿用上次额外卡组）；其余时候只给 `board_changes`，列出相对上次有变化的顶层字段（`phase`、`chain` 等）和各方字段（如 `you.hand`、`opponent.monster_zones`），墓地/除外区仅追加时发 `graveyard_added`/`banished_added`，额外卡组发 `extra_changed`；完全没变时 `board` 为 `"unchanged"`。`get_state({ full_board: true })` 重新取完整局面。入口 B 每次都给完整局面 |
+| `prompt` | 当前询问，只在 `status` 为 `decision` 时出现；MCP 紧凑模式下省略非 `side_deck` 选项的重复 `code` 与通用默认 `hint`，并去重额外卡组同名怪兽的特召选项 |
+| `new_cards` | 首次出现时提供卡文。紧凑换副列表不会提前消耗卡文，可通过 `card_text` 查询 |
+| `seat`、`host_info` | 只在开局前给出；`join_room` 另附精简 `main_deck`（不含副卡组），`get_deck` 默认返回当前生效的主/额外卡组（`include_side=true` 才列副卡组） |
+| `clock` | 最近一次房主报秒（未开计时则不出现；MCP 紧凑模式仅发 `seconds_left`） |
+| `match` | 只在比赛模式（BO3）房间出现：`games`、`wins`、`losses`、`draws` 为已结束的局数和战绩，`deck_changed` 表示当前用的卡组是否已换副（MCP 紧凑模式下仅在变化、开局/结束或换副时发送）。比赛模式下 `status` 只在整场结束时变为 `ended`，局间 `result` 是上一局的结果 |
 
 ## 局面 `board`
 
@@ -47,8 +47,9 @@
 ```
 
 - **ref** 标出一张卡的位置：`me`／`op`，区域（`hand`、`mzone`、`szone`、`grave`、`banished`、`extra`、`deck`），序号从 0 起。超量素材在后面加 `:m0`、`:m1`。选项里的 `ref` 与局面一致。
-- **对方的暗牌**（手牌、里侧卡、卡组、里侧额外）只给数量和位置，`name` 为 `"(hidden)"`。手牌被对方效果确认过也不保留，洗切后旧信息作废；公开状态的手牌出现在 `revealed_hand`。
+- **对方的暗牌**（手牌、里侧卡、卡组、里侧额外）只给数量和位置，`name` 为 `"(hidden)"`。公开状态的手牌出现在 `revealed_hand`；曾经由公开确认/检索/回手等途径可见、且尚未公开离开手牌的卡名汇总在 `opponent.confirmed_hand`（为空时省略；洗牌会清除位置对应关系，未知离手后保守清除无法定位的记录）。
 - **怪兽区**给当前攻守、等级或阶级、属性、种族；攻击力被改动时附 `base_atk`，效果被无效时附 `disabled`。另有 `materials`（素材卡名）、`counters`（指示物名与数量）、`equipped_to`、`linked_to`（取对象关系）。
+- **墓地与除外区**的怪兽卡附精简 `monster` 字段（如 `"LIGHT Beast Lv2 ATK200"`，反映受不死世界等影响的当前属性/种族），若存在效果无效状态（如被冥界之魔王 哈迪斯战破进墓）同样附 `disabled: true`。
 - **魔陷区**的 `position` 只分 `faceup`／`facedown`。场地区单列为 `field_zone`。额外卡组按卡名计数，顺序没有意义。
 - **连锁**列出当前连锁每一环的发动者、卡、效果说明和对象。
 
@@ -125,6 +126,19 @@ Opponent took damage: 800 (LP 850).
 ## 体积
 
 随机对局实测（2026-12-03，两副示例卡组）：改为增量局面后，单次状态的 JSON 中位约 0.8 KB，九成在 2.5 KB 以内（此前给完整局面时中位约 2.5 KB）。真实客户端实测（Claude Code + Sonnet，对真人，T3 被击杀的一局，改动前）：模型共读到约 200 KB 的工具结果，其中局面占 68%；上下文从 48k 涨到 150k token，按这个速度一局正常长度的对局会顶到上下文上限。
+
+## Automatic replies and waiting
+
+- The MCP automatically answers provably unique semantic choices (including single mandatory options, exact all-card selections, and small validated sum/tribute selections); standalone cancellable choices are kept manual, while an immediate single-card follow-up `select_cards` right after a model-initiated `special_summon` or `attack` (e.g. only tuner or only attack target) is auto-confirmed. Ordinary single-zone placement on your own monster or spell/trap field is automatic by default and omitted from `automatic_actions` (already recorded in `events`). Use `--select-zone` to ask for placement decisions; genuinely forced choices remain automatic. Opponent/mixed/zone-disabling choices remain manual unless forced.
+- `automatic_actions` reports intervening non-routine automatic answers (excluding routine chain passes and ordinary own-field single-zone placement), including selected visible cards; they also participate in first-seen card text delivery. The engine still validates every response. A rejected automatic answer is exposed as a manual retry.
+- `--chain-mode default|all|ask` controls chain timing. `ask` retains per-turn questions; fixed modes do not ask. During a duel, `submit_decision` also accepts an optional `chain_mode` override (`"default"`, `"all_this_turn"`, `"off_until_battle"`, `"off_until_end"`, `"off_this_turn"`): `"off_*"` auto-passes optional chains (never mandatory triggers) with the same `autoDelayMs` pacing until the target phase or next turn, while `"all_this_turn"` enables full timing (e.g. Draw/Standby Trap Dustshoot). Passing an override on `end_turn` / `end_phase` (or during End Phase) targets the next turn and auto-resets afterward. Local stdio waits up to 45 seconds by default (`--wait-ms 1000..90000`); configure the client timeout above this value. Ordinary opponent actions do not wake the model, only an actionable prompt, end/disconnect or wait timeout. HTTP clients may need a shorter timeout.
+
+## 低开销状态提示
+
+- 公开选牌时仅在位置仍可确认时显示对方手牌名。换副时的 `opponent_seen` 记录本局公开确认、召唤或发动过的对方卡名，`main_types` 统计自己的主卡构成。
+- `normal_summons_declared` 和 `attacked` 是本回合观测到的召唤宣言次数和攻击过的在场怪兽位置。剩余召唤权和攻击权以引擎选项为准。
+- `get_state({synchro_level:9})` 按当前表侧怪兽的等级和调整身份列出等级组合，素材限制仍需查阅卡文和引擎提示。
+- 新日志中 `size_unit` 为 `utf8`，旧版的两个长度列按 UTF-16 代码单元统计。
 
 ## English summary
 

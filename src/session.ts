@@ -1,6 +1,6 @@
 import { createConnection, type Socket } from "node:net";
 import { CardLibrary, cardSheet } from "./cards.js";
-import { Decisions, LOCAL_PACKET, chainModeQuestion, coreQuestion, lobbyQuestion, sideQuestion } from "./decisions.js";
+import { automaticAnswer, Decisions, LOCAL_PACKET, chainModeQuestion, coreQuestion, lobbyQuestion, sideQuestion } from "./decisions.js";
 import { MSG } from "./protocol/constants.js";
 import { CTOS, STOC, RoomSeat, encodeDeck, joinRequest, playerInfo, type Deck } from "./room.js";
 import { DuelState } from "./state.js";
@@ -13,6 +13,9 @@ const QUESTIONS = new Set<number>([MSG.SELECT_BATTLECMD, MSG.SELECT_IDLECMD, MSG
 const MAX_EVENTS = 80;
 
 export interface JoinOptions { port: number; name: string; host?: string; room?: string; }
+export type ChainOverrideMode = "default" | "all_this_turn" | "off_until_battle" | "off_until_end" | "off_this_turn";
+interface ChainOverride { mode: "all" | "off"; until: "turn" | "battle" | "end"; targetTurn: number; }
+const BATTLE_OR_END = new Set(["battle_start", "battle_step", "damage", "damage_calculation", "battle", "end"]);
 
 export class Session {
   private socket?: Socket;
@@ -34,11 +37,20 @@ export class Session {
   /** Random pause before automatic answers, in ms; [0, 0] answers at once. */
   autoDelayMs: [number, number] = [300, 700];
   private chainMode: "all" | "default" = "all";
+  private chainOverride?: ChainOverride;
   private askChainMode = false;
   private held?: Buffer;
+  /** Disable ordinary zone auto-placement to make positional choices manually. */
+  autoPlace = true;
+  private automaticActions: { kind: string; hint?: string; answer: string[]; choices: import("./decisions.js").Choice[] }[] = [];
   /** Give the whole board every time (stateless callers such as auto-play); otherwise only what changed. */
   fullBoard = false;
+  /** Compact MCP output: strip redundant codes/hints, omit unchanged match, and refresh full board each own Main Phase 1. */
+  compact = false;
   private wantFull = false;
+  private lastFullBoardTurn = 0;
+  private lastMatchKey?: string;
+  private autoConfirmNextSelect = false;
   decisionsMade = 0;
 
   /** Set when board tracking failed; prompts still come straight from the host. */
@@ -47,6 +59,8 @@ export class Session {
   private current: Deck;
   private proposed?: Deck;
   private score = { games: 0, wins: 0, losses: 0, draws: 0 };
+
+  get currentDeck(): Deck { return this.current; }
 
   constructor(private deck: Deck, private cards: CardLibrary, private cardText: "first" | "never" = "first", private strict = false) {
     this.duel = new DuelState(cards);
@@ -154,14 +168,27 @@ export class Session {
       return;
     }
     if (!QUESTIONS.has(msg)) {
-      if (msg === MSG.START || msg === MSG.WIN) this.decisions.invalidate();
-      if (msg === MSG.START) { this.clock = null; this.boardWarning = undefined; this.held = undefined; this.askChainMode = false; }
-      if (msg === MSG.NEW_TURN) {
-        if (this.chainSetting === "ask") this.askChainMode = true;
-        else this.chainMode = this.chainSetting;
+      if (msg === MSG.START || msg === MSG.WIN) { this.decisions.invalidate(); this.autoConfirmNextSelect = false; this.chainOverride = undefined; }
+      if (msg === MSG.START) {
+        this.clock = null; this.boardWarning = undefined; this.held = undefined;
+        this.askChainMode = false; this.chainMode = this.chainSetting === "default" ? "default" : "all";
+        this.lastView = undefined; this.lastFullBoardTurn = 0;
       }
+      if (msg === MSG.NEW_TURN) this.autoConfirmNextSelect = false;
+      if (msg === MSG.NEW_PHASE) this.autoConfirmNextSelect = false;
       try {
         this.duel.apply(data);
+        if (msg === MSG.NEW_TURN) {
+          if (this.chainOverride && this.duel.turn > this.chainOverride.targetTurn) this.chainOverride = undefined;
+          const overridden = this.chainOverride && this.duel.turn === this.chainOverride.targetTurn;
+          if (this.chainSetting === "ask" && !overridden) this.askChainMode = true;
+          else if (this.chainSetting !== "ask") this.chainMode = this.chainSetting;
+        } else if (msg === MSG.NEW_PHASE && this.chainOverride && this.duel.turn === this.chainOverride.targetTurn) {
+          if ((this.chainOverride.until === "battle" && BATTLE_OR_END.has(this.duel.phase ?? ""))
+            || (this.chainOverride.until === "end" && this.duel.phase === "end")) {
+            this.chainOverride = undefined;
+          }
+        }
         if (msg === MSG.WIN && this.duel.result) {
           this.score.games++;
           const w = this.duel.result.winner;
@@ -187,8 +214,14 @@ export class Session {
     if (self === undefined) throw new Error("decision before MSG_START");
     const hint = this.duel.selectHint ? this.cards.describe(this.duel.selectHint) : undefined;
     this.duel.selectHint = 0;
-    const question = coreQuestion(data, { state: this.duel, cards: this.cards, self, hint, timing: this.duel.timing, chainMode: this.chainMode });
+    const effectiveChainMode = this.chainOverride && this.duel.turn === this.chainOverride.targetTurn
+      ? this.chainOverride.mode : this.chainMode;
+    const question = coreQuestion(data, { state: this.duel, cards: this.cards, self, hint, timing: this.duel.timing, chainMode: effectiveChainMode });
+    this.duel.timing = undefined;
     if (!question) throw new Error("unhandled 706 decision " + data[0]);
+    const allowCancelableSingle = this.autoConfirmNextSelect;
+    this.autoConfirmNextSelect = false;
+    question.auto = automaticAnswer(question, this.autoPlace, allowCancelableSingle);
     const prompt = this.decisions.open(question);
     if (question.auto) {
       // Like the 706 client's "wait for chain" option: pass after a short random pause, so an opponent
@@ -196,9 +229,18 @@ export class Session {
       const [lo, hi] = this.autoDelayMs;
       const send = () => {
         if (this.decisions.question !== question) return;
-        void this.decisions.submit(prompt.prompt_id, question.auto!, this.write).then(r => {
+        const answer = question.auto!;
+        // Preserve visible information from forced prompts, even if the card disappears before the next board.
+        // Routine chain passes and own-field single-zone auto-placements (already in events) are omitted.
+        const routineZone = question.kind === "select_zone" && this.autoPlace && answer.length === 1
+          && /^me:(?:mzone|szone):[0-4]$/.test(answer[0]);
+        if (!(question.kind === "chain" && answer[0] === "pass") && !routineZone) {
+          this.automaticActions.push({ kind: question.kind, hint: question.hint, answer,
+            choices: question.choices.filter(c => answer.includes(c.id)) });
+        }
+        void this.decisions.submit(prompt.prompt_id, answer, this.write).then(r => {
           if (r.status === "unknown") this.close("automatic response delivery unknown");
-        });
+        }).catch(e => this.close("automatic response failed: " + String(e)));
       };
       if (hi > 0) setTimeout(send, lo + Math.random() * (hi - lo)); else send();
     }
@@ -230,11 +272,19 @@ export class Session {
     const status = prompt ? "decision" : this.status;
     const started = this.duel.self !== undefined;
     const fullBoard = started ? this.duel.view() : undefined;
+    // Periodically send a fresh full board at the start of each of your own Main Phase 1s to prevent drift.
+    const periodicFull = this.compact && !this.fullBoard && started
+      && this.duel.turnPlayer === this.duel.self && this.duel.phase === "main_1"
+      && this.duel.turn > this.lastFullBoardTurn && prompt?.kind === "main_phase";
     // After the first full board, give only the parts that changed since the last state this seat was given.
     let board: unknown, boardChanges: Record<string, unknown> | undefined;
     if (fullBoard) {
-      if (this.fullBoard || this.wantFull || !this.lastView) board = fullBoard;
-      else board = (boardChanges = diffView(this.lastView, fullBoard)) ? undefined : "unchanged";
+      if (this.fullBoard || this.wantFull || !this.lastView || periodicFull) {
+        const sameExtra = periodicFull && !this.wantFull && this.lastView
+          && JSON.stringify((this.lastView.you as { extra?: unknown }).extra) === JSON.stringify(fullBoard.you.extra);
+        board = sameExtra ? { ...fullBoard, you: { ...fullBoard.you, extra: undefined, extra_unchanged: true } } : fullBoard;
+        if (this.duel.turnPlayer === this.duel.self && this.duel.phase === "main_1") this.lastFullBoardTurn = this.duel.turn;
+      } else board = (boardChanges = diffView(this.lastView, fullBoard)) ? undefined : "unchanged";
       this.lastView = fullBoard;
       this.wantFull = false;
     }
@@ -243,17 +293,43 @@ export class Session {
     if (all.length) this.eventCursor = all[all.length - 1].seq;
     const events = fresh.slice(-MAX_EVENTS).map(e => e.text);
     const result = this.duel.result;
+    const automaticActions = this.automaticActions.splice(0);
+    const siding = this.compact && prompt?.kind === "side_deck";
+    const newCards = this.newCards({ board: fullBoard, prompt: siding ? undefined : prompt, automaticActions });
+    const matchObj = this.hostInfo?.mode === 1 ? { ...this.score, deck_changed: !sameDeck(this.current, this.deck) } : undefined;
+    let includeMatch = !!matchObj;
+    if (matchObj && this.compact) {
+      const key = JSON.stringify(matchObj);
+      includeMatch = key !== this.lastMatchKey || !started || !!result || prompt?.kind === "side_deck" || status === "ended";
+      this.lastMatchKey = key;
+    }
+    const outBoard = this.compact && board && typeof board === "object" ? stripCodes(board) : board;
+    const outBoardChanges = this.compact && boardChanges ? stripCodes(boardChanges) as Record<string, unknown> : boardChanges;
+    const outPrompt = this.compact && prompt ? compactPrompt(prompt) : prompt;
+    const outAuto = this.compact && automaticActions.length ? stripCodes(automaticActions) as typeof automaticActions : automaticActions;
+    const outClock = this.clock ? (this.compact ? { seconds_left: this.clock.seconds } : { seconds_left: this.clock.seconds, observed_at: this.clock.observed_at }) : undefined;
     return {
       status, ...(this.reason ? { reason: this.reason } : {}),
       ...(result ? { result } : {}),
-      ...(this.hostInfo?.mode === 1 ? { match: { ...this.score, deck_changed: !sameDeck(this.current, this.deck) } } : {}),
+      ...(includeMatch ? { match: matchObj } : {}),
       ...(started ? {} : { seat: this.seat.seat ?? null, host_info: this.hostInfo }),
-      ...(this.clock ? { clock: { seconds_left: this.clock.seconds, observed_at: this.clock.observed_at } } : {}),
+      ...(outClock ? { clock: outClock } : {}),
       ...(fresh.length > MAX_EVENTS ? { events_truncated: fresh.length - MAX_EVENTS } : {}),
-      events, ...(board !== undefined ? { board } : {}), ...(boardChanges ? { board_changes: boardChanges } : {}), prompt, ...(this.boardWarning ? { board_warning: this.boardWarning } : {}),
-      new_cards: this.newCards({ board: fullBoard, prompt }),
+      events, ...(outBoard !== undefined ? { board: outBoard } : {}), ...(outBoardChanges ? { board_changes: outBoardChanges } : {}), prompt: outPrompt, ...(this.boardWarning ? { board_warning: this.boardWarning } : {}),
+      ...(outAuto.length ? { automatic_actions: outAuto } : {}),
+      ...(siding ? { opponent_seen: this.duel.revealedOpponentCards(), main_types: this.mainTypes() } : {}),
+      new_cards: newCards,
       next_tool: status === "waiting" ? "wait_decision" : status === "decision" ? "submit_decision" : undefined,
     };
+  }
+
+  private mainTypes() {
+    const counts = { monsters: 0, spells: 0, traps: 0, unknown: 0 };
+    for (const code of this.current.main) {
+      const type = this.cards.card(code)?.type ?? 0;
+      counts[type & 1 ? "monsters" : type & 2 ? "spells" : type & 4 ? "traps" : "unknown"]++;
+    }
+    return counts;
   }
 
   private wake() { for (const notify of [...this.listeners]) notify(); }
@@ -284,11 +360,37 @@ export class Session {
     return this.state();
   }
 
-  async submit(id: string, answer: string[], waitMs: number, signal?: AbortSignal) {
+  private applyChainOverride(mode: ChainOverrideMode | undefined, chosenAction?: string) {
+    if (!mode) return;
+    if (mode === "default") { this.chainOverride = undefined; this.chainMode = "default"; return; }
+    const nextTurn = chosenAction === "end_turn" || chosenAction === "end_phase" || this.duel.phase === "end";
+    const targetTurn = this.duel.turn + (nextTurn ? 1 : 0);
+    if (mode === "all_this_turn") this.chainOverride = { mode: "all", until: "turn", targetTurn };
+    else if (mode === "off_this_turn") this.chainOverride = { mode: "off", until: "turn", targetTurn };
+    else if (mode === "off_until_battle") this.chainOverride = { mode: "off", until: "battle", targetTurn };
+    else if (mode === "off_until_end") this.chainOverride = { mode: "off", until: "end", targetTurn };
+  }
+
+  async submit(id: string, answer: string[], waitMs: number, signal?: AbortSignal, chainMode?: ChainOverrideMode) {
+    const curQ = this.decisions.question;
     const fresh = this.decisions.view()?.prompt_id === id;
-    const receipt = await this.decisions.submit(id, answer, this.write);
+    const chosenAction = fresh && curQ && (curQ.kind === "main_phase" || curQ.kind === "battle_phase") && answer.length === 1
+      ? curQ.choices.find(c => c.id === answer[0])?.action : undefined;
+    const prevOverride = this.chainOverride;
+    const prevMode = this.chainMode;
+    if (fresh) this.applyChainOverride(chainMode, chosenAction);
+    if (chosenAction === "special_summon" || chosenAction === "attack") this.autoConfirmNextSelect = true;
+    let receipt;
+    try {
+      receipt = await this.decisions.submit(id, answer, this.write);
+    } catch (e) {
+      this.autoConfirmNextSelect = false;
+      this.chainOverride = prevOverride;
+      this.chainMode = prevMode;
+      throw e;
+    }
     if (fresh) this.decisionsMade++;
-    if (receipt.status === "unknown") this.close("response delivery unknown");
+    if (receipt.status === "unknown") { this.autoConfirmNextSelect = false; this.close("response delivery unknown"); }
     return { receipt, next: fresh && waitMs && receipt.status === "sent" ? await this.wait(waitMs, signal) : undefined };
   }
 
@@ -313,8 +415,49 @@ export function eventHistory(events: readonly { turn: number; text: string }[], 
   return { from_turn: fromTurn, ...(picked.length > limit ? { truncated: picked.length - limit } : {}), lines };
 }
 
+const GENERIC_HINTS = new Set([
+  "Choose your next action in the Main Phase.",
+  "Choose your next action in the Battle Phase.",
+  "Respond with a chain, or pass.",
+]);
+
+function stripCodes(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripCodes);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === "code") continue;
+      out[k] = stripCodes(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function compactPrompt<T extends { kind: string; hint?: string }>(prompt: T): T {
+  const base = prompt.kind === "side_deck" ? { ...prompt } : stripCodes(prompt) as T;
+  if (base.hint && GENERIC_HINTS.has(base.hint)) delete base.hint;
+  return base;
+}
+
 /** Piles that mostly grow at the end: when they only grew, send the new cards and the count instead of the whole list. */
 const PILES = new Set(["graveyard", "banished"]);
+
+type ExtraGroup = { name: string; code: number; count: number; faceup?: boolean };
+
+function diffExtra(oldList: ExtraGroup[], newList: ExtraGroup[]): ExtraGroup[] | undefined {
+  const key = (g: ExtraGroup) => `${g.code}:${g.faceup ? 1 : 0}`;
+  const prev = new Map(oldList.map(g => [key(g), g]));
+  const next = new Map(newList.map(g => [key(g), g]));
+  const changed: ExtraGroup[] = [];
+  for (const [k, g] of next) {
+    if (prev.get(k)?.count !== g.count) changed.push(g);
+  }
+  for (const [k, g] of prev) {
+    if (!next.has(k)) changed.push({ ...g, count: 0 });
+  }
+  return changed.length > 0 && changed.length < newList.length ? changed : undefined;
+}
 
 /** Top-level board fields and per-side fields whose value changed; undefined when nothing did. */
 export function diffView(before: Record<string, unknown>, after: Record<string, unknown>) {
@@ -329,7 +472,14 @@ export function diffView(before: Record<string, unknown>, after: Record<string, 
         if (PILES.has(k) && Array.isArray(old) && Array.isArray(v) && v.length > old.length && same(old, v.slice(0, old.length))) {
           side[k + "_added"] = v.slice(old.length);
           side[k + "_count"] = v.length;
+        } else if (k === "extra" && Array.isArray(old) && Array.isArray(v)) {
+          const delta = diffExtra(old as ExtraGroup[], v as ExtraGroup[]);
+          if (delta) side.extra_changed = delta;
+          else side.extra = v;
         } else side[k] = v;
+      }
+      if (prev.confirmed_hand !== undefined && (value as Record<string, unknown>).confirmed_hand === undefined) {
+        side.confirmed_hand = [];
       }
       if (Object.keys(side).length) out[key] = side;
     } else if (!same(before[key], value)) out[key] = value;

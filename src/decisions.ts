@@ -71,8 +71,8 @@ export function lobbyQuestion(kind: "turn" | "hand"): Question {
 }
 
 export interface Ctx { state: DuelState; cards: CardLibrary; self: number; hint?: string; timing?: string;
-  /** "default" skips chain prompts the way the 706 client's default chain setting does. */
-  chainMode?: "all" | "default" }
+  /** "default" skips specount=0 chain prompts; "off" skips all optional chain prompts; "all" asks every non-empty chain prompt. */
+  chainMode?: "all" | "default" | "off" }
 
 /** Packet number of questions the tool answers itself; nothing is sent to the host. */
 export const LOCAL_PACKET = -1;
@@ -94,7 +94,8 @@ export function chainModeQuestion(turn: number, yours: boolean): Question {
 function cardChoice(ctx: Ctx, id: string, code: number, p: { controller: number; location: number; sequence: number; sub?: number }, extra: Partial<Choice> = {}): Choice {
   const { state, cards, self } = ctx;
   const card = state.get(p.controller, p.location, p.sequence, p.location & LOCATION.OVERLAY ? p.sub ?? 0 : 0);
-  const known = code || (card ? state.visibleCode(card) : 0);
+  const revealed = p.controller !== self && p.location === LOCATION.HAND ? card?.confirmedCode : undefined;
+  const known = code || revealed || (card ? state.visibleCode(card) : 0);
   const c: Choice = { id, ...extra };
   c.card = known ? cards.name(known) ?? "#" + known : "(hidden)";
   if (known) c.code = known;
@@ -174,6 +175,7 @@ export function coreQuestion(data: Buffer, ctx: Ctx): Question | undefined {
       const groups = msg === MSG.SELECT_IDLECMD
         ? [["normal_summon", 7], ["special_summon", 7], ["change_position", 7], ["set_monster", 7], ["set_spell_trap", 7], ["activate", 11]] as const
         : [["activate", 11], ["attack", 8]] as const;
+      const seenExtraSummon = new Set<number>();
       groups.forEach(([action, width], command) => {
         const count = r.u8();
         for (let i = 0; i < count; i++) {
@@ -182,6 +184,10 @@ export function coreQuestion(data: Buffer, ctx: Ctx): Question | undefined {
           const extra: Partial<Choice> = { action };
           if (width === 11) { const d = r.u32(); extra.effect = desc(d) ?? (d ? "effect " + d : "activate"); }
           if (width === 8 && r.u8()) extra.direct_attack = true;
+          if (action === "special_summon" && p.location === LOCATION.EXTRA && code) {
+            if (seenExtraSummon.has(code)) continue;
+            seenExtraSummon.add(code);
+          }
           push(cardChoice(ctx, "", code, p, extra), (i << 16) | command);
         }
       });
@@ -280,8 +286,8 @@ export function coreQuestion(data: Buffer, ctx: Ctx): Question | undefined {
       const q: Question = { kind: "chain", packet: CTOS_RESPONSE, answer: "one", choices, cancel_id: cancel,
         hint: [ctx.timing, ctx.hint ?? (forced ? "A mandatory effect must be put on the chain." : "Respond with a chain, or pass.")].filter(Boolean).join(" "),
         encode: a => int32(one(a, { choices, cancel_id: cancel })) };
-      // 0x7f marks a choice among triggers, which is always asked.
-      if (!count || (ctx.chainMode === "default" && !forced && specount === 0)) q.auto = ["pass"];
+      // 0x7f marks a choice among triggers, which is always asked unless chainMode is "off" (non-forced).
+      if (!count || (!forced && (ctx.chainMode === "off" || (ctx.chainMode === "default" && specount === 0)))) q.auto = ["pass"];
       return q;
     }
     case MSG.SELECT_PLACE: case MSG.SELECT_DISFIELD: {
@@ -444,6 +450,53 @@ function selectSum(data: Buffer, ctx: Ctx): Question {
     } };
 }
 
+/** Pick only a provably unique semantic answer; optional zone placement is a client preference. */
+export function automaticAnswer(q: Question, autoPlace = true, allowCancelableSingle = false): string[] | undefined {
+  if (q.auto) return q.auto; // existing chain timing policy
+  if (q.cancel_id) {
+    if (allowCancelableSingle && q.kind === "select_cards" && q.cancel_id === "cancel"
+      && q.min === 1 && q.max === 1 && q.choices.length === 1) {
+      const candidate = [q.choices[0].id];
+      try { q.encode(candidate); return candidate; } catch (e) { if (isAnswerError(e)) return undefined; throw e; }
+    }
+    return undefined;
+  }
+  const ids = q.choices.map(c => c.id);
+  let answer: string[] | undefined;
+  if (q.answer === "one" && ids.length === 1) answer = ids;
+  else if (q.answer === "some") {
+    if (["select_cards", "select_zone", "select_disabled_zone", "declare_type", "declare_attribute"].includes(q.kind)
+      && q.min === q.max && (q.min === ids.length || q.max === 0)) answer = q.max === 0 ? [] : ids;
+    else if (q.kind === "remove_counters") {
+      const counts = q.choices.map(c => Number(c.counters));
+      if (counts.every(n => Number.isInteger(n) && n >= 0)) {
+        if (q.min === counts.reduce((a, b) => a + b, 0)) answer = ids.flatMap((id, i) => Array(counts[i]).fill(id));
+        else if (ids.length === 1 && q.min !== undefined) answer = Array(q.min).fill(ids[0]);
+      }
+    } else if (["select_sum", "select_tribute"].includes(q.kind) && ids.length <= 12) {
+      // Enumerate small unordered selections using the existing engine-response validator.
+      // Do not guess when there are multiple legal sets or the search would be expensive.
+      for (let mask = 0; mask < (1 << ids.length); mask++) {
+        const candidate = ids.filter((_, i) => mask & (1 << i));
+        try { q.encode(candidate); } catch (e) { if (isAnswerError(e)) continue; throw e; }
+        if (answer !== undefined) return undefined;
+        answer = candidate;
+      }
+    }
+    if (answer === undefined && autoPlace && q.kind === "select_zone" && q.min === 1 && q.max === 1
+      && ids.length > 0 && q.choices.every(c => !c.occupied_by)
+      && (ids.every(id => /^me:mzone:[0-4]$/.test(id)) || ids.every(id => /^me:szone:[0-4]$/.test(id)))) {
+      // Ordinary single-card placement on our field: prefer the centre, then nearby zones.
+      // Opponent zones, mixed zones, field spells with special choices, and zone disabling stay manual.
+      answer = [ids.slice().sort((a, b) => Math.abs(Number(a.slice(-1)) - 2) - Math.abs(Number(b.slice(-1)) - 2))[0]];
+    }
+  }
+  if (answer !== undefined) {
+    try { q.encode(answer); } catch (e) { if (isAnswerError(e)) return undefined; throw e; }
+  }
+  return answer;
+}
+
 type Receipt = { prompt_id: string; answer: string[]; status: "pending" | "sent" | "unknown" | "rejected_by_host" };
 type Writer = (packet: number, bytes: Buffer) => Promise<void>;
 
@@ -481,7 +534,7 @@ export class Decisions {
     if (!this.previous) throw new Error("unmatched host retry");
     const { receipt, question } = this.previous;
     receipt.status = "rejected_by_host";
-    return this.open(question, receipt.prompt_id);
+    return this.open(question.auto ? { ...question, auto: undefined } : question, receipt.prompt_id);
   }
 
   async submit(promptId: string, answer: string[], write: Writer): Promise<Receipt> {

@@ -14,6 +14,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { values } = parseArgs({ options: {
   host: { type: "string" }, resources: { type: "string" }, deck: { type: "string" }, deck2: { type: "string" }, "deck-dir": { type: "string" },
   cards: { type: "string" }, duels: { type: "string", default: "1" }, seed: { type: "string" },
+  "chain-mode": { type: "string", default: "ask" }, "select-zone": { type: "boolean" },
   log: { type: "string" }, mode: { type: "string", default: "0" }, "via-set-deck": { type: "boolean" }, "max-decisions": { type: "string", default: "3000" }, time: { type: "string", default: "0" },
 } });
 if (!values.host || !values.resources || !(values.deck || values["deck-dir"])) throw new Error("--host, --resources and --deck or --deck-dir are required");
@@ -45,6 +46,8 @@ function startHost() {
 
 async function startSeat(deck, viaSetDeck = false) {
   const args = [join(root, "dist/src/mcp.js"), "--strict", "--auto-delay-ms", "0", ...(viaSetDeck ? [] : ["--deck", resolve(deck)])];
+  args.push("--chain-mode", values["chain-mode"]);
+  if (values["select-zone"]) args.push("--select-zone");
   if (values.cards) args.push("--cards", resolve(values.cards));
   else args.push("--no-default-env");
   const client = new Client({ name: "duel-local", version: "0" });
@@ -99,10 +102,10 @@ export function randomAnswer(prompt) {
 }
 
 async function playSeat(name, client, stats) {
-  let state = await call(client, "wait_decision", { wait_ms: 20000 });
+  let state = await call(client, "wait_decision");
   for (;;) {
     if (["ended", "closed", "unsupported"].includes(state.status)) return state;
-    if (state.status !== "decision") { state = await call(client, "wait_decision", { wait_ms: 20000 }); continue; }
+    if (state.status !== "decision") { state = await call(client, "wait_decision"); continue; }
     const prompt = state.prompt;
     if (++stats.decisions > Number(values["max-decisions"])) throw new Error("too many decisions");
     stats.kinds[prompt.kind] = (stats.kinds[prompt.kind] ?? 0) + 1;
@@ -111,15 +114,15 @@ async function playSeat(name, client, stats) {
     const started = Date.now();
     let r;
     try {
-      r = await call(client, "submit_decision", { prompt_id: prompt.prompt_id, answer, wait_next_ms: 20000 });
+      r = await call(client, "submit_decision", { prompt_id: prompt.prompt_id, answer });
     } catch (error) {
       // Our own sum/tribute guesses may be rejected locally; retry with a fresh random answer.
       if (/Not a legal answer|invalid|not legal|must|sum|exactly|between/.test(String(error))) { stats.localRejects++; continue; }
       throw error;
     }
     stats.ms.push(Date.now() - started);
-    if (r.receipt.status !== "sent") throw new Error("receipt " + JSON.stringify(r.receipt));
-    state = r.next ?? await call(client, "wait_decision", { wait_ms: 20000 });
+    if (r.receipt && r.receipt.status !== "sent") throw new Error("receipt " + JSON.stringify(r.receipt));
+    state = r.receipt ? (r.next ?? await call(client, "wait_decision")) : r;
     if (state.prompt?.retry_of) stats.retries++;
   }
 }

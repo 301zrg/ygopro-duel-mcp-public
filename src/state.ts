@@ -16,6 +16,8 @@ export interface Card {
   targets: Set<Card>;
   q: Partial<Record<"alias" | "type" | "level" | "rank" | "attribute" | "race" | "attack" | "defense" |
     "baseAttack" | "baseDefense" | "reason" | "owner" | "status", number>>;
+  /** Last publicly confirmed code while this card sits unshuffled in the opponent's hand. */
+  confirmedCode?: number;
 }
 
 interface ChainLink {
@@ -70,8 +72,68 @@ export class DuelState {
   result?: { winner: "self" | "opponent" | "draw"; reason: string };
   disabledZones = 0;
   attack?: { attacker?: Card; target?: Card };
+  /** Seat-visible multiset of card codes confirmed in the opponent's hand and not yet seen leaving publicly. */
+  private opponentConfirmedHand: number[] = [];
+  private opponentSeen = new Set<number>();
+  private normalSummons = [0, 0];
+  private attacks = new Set<Card>();
+
+  private observe(player: number, code: number) {
+    if (code && player !== this.self) this.opponentSeen.add(code);
+  }
+
+  /** Arithmetic only. Target-specific material rules remain with the host. */
+  synchroSums(level: number) {
+    const pool = this.sides[this.self ?? 0].mzone.flatMap(c => {
+      if (!c || !(c.position & POS.FACEUP)) return [];
+      const data = this.cards.card(c.code);
+      const type = c.q.type ?? data?.type ?? 0, lv = c.q.level ?? data?.level;
+      if (!lv || !type || (type & (TYPE.XYZ | TYPE.LINK))) return [];
+      return [{ ref: this.ref(c), level: lv, tuner: !!(type & TYPE.TUNER) }];
+    });
+    const sums: string[][] = [];
+    for (let mask = 1; mask < 1 << pool.length; mask++) {
+      const group = pool.filter((_, i) => mask & (1 << i));
+      if (group.length >= 2 && group.filter(c => c.tuner).length === 1
+          && group.reduce((n, c) => n + c.level, 0) === level) sums.push(group.map(c => c.ref));
+    }
+    return { level, pool, sums, note: "Level sums only. Check summon and material restrictions in the prompt and card text." };
+  }
+
+  revealedOpponentCards() {
+    return [...this.opponentSeen].map(code => this.cards.name(code) ?? "#" + code);
+  }
+
+  // Shuffling breaks slot identity. A later partial reveal may show the same copies again.
+  private reconcileHand(player: number, departed?: number) {
+    const hand = this.sides[player].hand;
+    const bound = hand.flatMap(c => c.confirmedCode ? [c.confirmedCode] : []);
+    const remaining = this.opponentConfirmedHand.slice();
+    for (const code of bound) {
+      const i = remaining.indexOf(code);
+      if (i >= 0) remaining.splice(i, 1);
+    }
+    // After an unidentified departure no particular unbound copy is guaranteed.
+    this.opponentConfirmedHand = departed === 0 || bound.length + remaining.length > hand.length
+      ? bound : [...bound, ...remaining];
+  }
 
   constructor(private cards: CardLibrary) {}
+
+  private recordOpponentHandCard(card: Card | undefined, code: number) {
+    if (!code || !card || this.self === undefined || card.controller === this.self || card.location !== LOCATION.HAND) return;
+    this.observe(card.controller, code);
+    if (card.confirmedCode === code) return;
+    if (card.confirmedCode) this.removeOpponentConfirmed(card.confirmedCode);
+    card.confirmedCode = code;
+    this.opponentConfirmedHand.push(code);
+  }
+
+  private removeOpponentConfirmed(code: number) {
+    if (!code) return;
+    const i = this.opponentConfirmedHand.indexOf(code);
+    if (i >= 0) this.opponentConfirmedHand.splice(i, 1);
+  }
 
   // ---- helpers -------------------------------------------------------------
   private who(player: number) { return player === this.self ? "You" : "Opponent"; }
@@ -209,6 +271,12 @@ export class DuelState {
           side.extra.forEach((c, i) => Object.assign(c, { controller: p, location: LOCATION.EXTRA, sequence: i, position: POS.FACEDOWN_DEFENSE }));
         });
         this.turn = 0; this.turnPlayer = undefined; this.phase = undefined; this.chain = []; this.result = undefined;
+        this.opponentConfirmedHand = [];
+        this.opponentSeen.clear();
+        this.attacks.clear();
+        this.normalSummons = [0, 0];
+        this.attack = this.timing = this.pendingChain = undefined;
+        this.selectHint = 0;
         this.log("Duel started. You go " + (this.self === 0 ? "first" : "second") + ".");
         break;
       }
@@ -240,7 +308,7 @@ export class DuelState {
         const hand = this.sides[player].hand;
         if (count !== hand.length) throw new Error(`state desync: hand of ${player} has ${hand.length}, shuffle says ${count}`);
         for (const c of hand) c.code = r.u32();
-        if (player !== this.self) for (const c of hand) c.position = POS.FACEDOWN_DEFENSE;
+        if (player !== this.self) for (const c of hand) { c.position = POS.FACEDOWN_DEFENSE; c.confirmedCode = undefined; }
         this.log(`${this.who(player)} shuffled the hand.`);
         break;
       }
@@ -303,8 +371,11 @@ export class DuelState {
           const p = { controller: r.u8(), location: r.u8(), sequence: r.u8() };
           const card = this.get(p.controller, p.location, p.sequence);
           if (card && code) card.code = code;
+          this.observe(p.controller, code);
+          if (card && code && p.location === LOCATION.HAND && p.controller !== this.self) card.confirmedCode = code;
           names.push(`${code ? this.cards.name(code) ?? "#" + code : "?"} (${this.refOf(p)})`);
         }
+        if (this.self !== undefined) this.reconcileHand(1 - this.self);
         this.log(`${this.who(player)} confirmed: ${names.join(", ")}.`);
         break;
       }
@@ -332,6 +403,9 @@ export class DuelState {
       case MSG.NEW_TURN: {
         this.turnPlayer = r.u8() & 1;
         this.turn++;
+        this.normalSummons = [0, 0];
+        this.attacks.clear();
+        this.attack = this.timing = undefined;
         this.phase = undefined;
         this.log(`Turn ${this.turn} (${this.turnPlayer === this.self ? "your" : "opponent's"} turn).`);
         break;
@@ -376,6 +450,8 @@ export class DuelState {
         const card = this.get(p.controller, p.location, p.sequence);
         if (card && code) card.code = code;
         if (card && msg === MSG.FLIPSUMMONING) card.position = p.sub;
+        this.observe(p.controller, code);
+        if (msg === MSG.SUMMONING) this.normalSummons[p.controller]++;
         const verb = { [MSG.SUMMONING]: "Normal Summoned", [MSG.SPSUMMONING]: "Special Summoned", [MSG.FLIPSUMMONING]: "Flip Summoned" }[msg];
         this.log(`${this.who(p.controller)} ${verb} ${code ? this.cards.name(code) ?? "#" + code : "a card"} (${this.refOf(p)}, ${positionName(p.sub)}).`);
         break;
@@ -388,6 +464,8 @@ export class DuelState {
         const desc = r.u32(), ct = r.u8();
         const card = this.get(p.controller, p.location, p.sequence, p.sub);
         if (card && code) card.code = code;
+        this.observe(p.controller, code);
+        this.timing = undefined;
         this.pendingChain = { card, code, player: p.controller, location: p.location, sequence: p.sequence, desc, targets: [] };
         const effect = this.cards.describe(desc);
         this.log(`Chain link ${ct}: ${this.who(p.controller)} activated ${this.cards.name(code) ?? "#" + code} (${this.refOf(p)})${effect ? ` — ${effect}` : ""}.`);
@@ -445,6 +523,7 @@ export class DuelState {
           const card = deck.pop()!;
           if (!(card.position & POS.FACEUP)) card.position = POS.FACEDOWN_DEFENSE;
           this.add(card, player, LOCATION.HAND, 0);
+          if (player !== this.self && (card.position & POS.FACEUP) && card.code) this.recordOpponentHandCard(card, card.code);
           drawn.push(player === this.self || card.position & POS.FACEUP ? this.cards.name(card.code) ?? "#" + card.code : "?");
         }
         this.log(player === this.self ? `You drew ${drawn.join(", ")}.` : `Opponent drew ${count} card(s)${drawn.some(n => n !== "?") ? ": " + drawn.join(", ") : ""}.`);
@@ -491,12 +570,14 @@ export class DuelState {
         const attacker = this.get(a.controller, a.location, a.sequence);
         const target = d.location ? this.get(d.controller, d.location, d.sequence) : undefined;
         this.attack = { attacker, target };
+        if (attacker) this.attacks.add(attacker);
+        this.timing = `Attack: ${this.label(attacker)} -> ${target ? this.label(target) : "direct"}.`;
         this.log(`${this.label(attacker)} attacks ${target ? this.label(target) : "directly"}.`);
         break;
       }
       case MSG.BATTLE: r.skip(26); break;
-      case MSG.ATTACK_DISABLED: this.log("The attack was negated."); break;
-      case MSG.DAMAGE_STEP_START: case MSG.DAMAGE_STEP_END: break;
+      case MSG.ATTACK_DISABLED: this.timing = undefined; this.log("The attack was negated."); break;
+      case MSG.DAMAGE_STEP_START: case MSG.DAMAGE_STEP_END: this.timing = undefined; break;
       case MSG.MISSED_EFFECT: {
         const p = r.place(), code = r.u32();
         this.log(`${this.cards.name(code) ?? "#" + code} (${this.refOf(p)}) missed the timing.`);
@@ -560,19 +641,38 @@ export class DuelState {
     }
     if (to.location === 0) {
       card = this.remove(from.controller, from.location, from.sequence);
+      if (this.self !== undefined && from.controller !== this.self && from.location === LOCATION.HAND) {
+        const prev = card.confirmedCode;
+        card.confirmedCode = undefined;
+        this.removeOpponentConfirmed(code || prev || 0);
+        this.reconcileHand(from.controller, code || prev || 0);
+      }
       this.clearTargets(card);
       this.log(`${this.label(card, code || card.code)} left the field.`);
       return;
     }
+    if (from.location === LOCATION.MZONE && to.location !== LOCATION.MZONE) this.attacks.delete(this.must(from));
     const before = this.describePlace(from);
     if (!(from.location & LOCATION.OVERLAY) && !(to.location & LOCATION.OVERLAY)) {
       card = this.must(from);
+      const leavingOpHand = this.self !== undefined && from.controller !== this.self && from.location === LOCATION.HAND
+        && (to.controller !== from.controller || to.location !== LOCATION.HAND);
+      const prevConfirmed = leavingOpHand ? card.confirmedCode : undefined;
+      if (leavingOpHand) card.confirmedCode = undefined;
       if (code || to.location === LOCATION.EXTRA) card.code = code || card.code;
       if ((from.location & (LOCATION.MZONE | LOCATION.SZONE)) && to.location !== from.location) card.counters.clear();
       if (to.location !== from.location) { this.clearTargets(card); this.detachEquip(card); card.q = {}; }
       this.remove(from.controller, from.location, from.sequence);
       card.position = to.sub;
       this.add(card, to.controller, to.location, to.sequence);
+      if (leavingOpHand) {
+        this.removeOpponentConfirmed(code || prevConfirmed || 0);
+        this.reconcileHand(from.controller, code || prevConfirmed || 0);
+      }
+      if (this.self !== undefined && to.controller !== this.self && to.location === LOCATION.HAND
+        && from.location !== LOCATION.DECK && from.location !== LOCATION.HAND && code) {
+        this.recordOpponentHandCard(card, code);
+      }
       if (to.location === LOCATION.MZONE && card.overlay.length) for (const m of card.overlay) m.controller = to.controller;
     } else if (!(from.location & LOCATION.OVERLAY)) {
       card = this.must(from);
@@ -714,7 +814,24 @@ export class DuelState {
       if (attr) v.attribute = attr;
       if (race) v.race = race;
       if (q.baseAttack !== undefined && q.attack !== undefined && q.baseAttack !== q.attack) v.base_atk = q.baseAttack;
-      if (q.status !== undefined && q.status & 0x1) v.disabled = true;
+    } else if (code && (card.location === LOCATION.GRAVE || card.location === LOCATION.REMOVED)) {
+      const q = card.q;
+      const data = this.cards.card(code);
+      const type = q.type ?? data?.type ?? 0;
+      if (type & TYPE.MONSTER) {
+        const attr = flagNames(q.attribute ?? data?.attribute ?? 0, ATTRIBUTES)[0];
+        const race = flagNames(q.race ?? data?.race ?? 0, RACES)[0];
+        const lv = type & TYPE.XYZ ? (q.rank ?? data?.level) : (q.level ?? data?.level);
+        const lvTag = lv ? `${type & TYPE.XYZ ? "R" : "Lv"}${lv}` : undefined;
+        const atk = q.attack ?? data?.attack;
+        const atkTag = atk !== undefined ? `ATK${atk < 0 ? "?" : atk}` : undefined;
+        const parts = [attr, race, lvTag, atkTag].filter(Boolean);
+        if (parts.length) v.monster = parts.join(" ");
+      }
+    }
+    if (code && (card.location === LOCATION.MZONE || card.location === LOCATION.SZONE || card.location === LOCATION.GRAVE || card.location === LOCATION.REMOVED)
+      && card.q.status !== undefined && (card.q.status & 0x1)) {
+      v.disabled = true;
     }
     if (card.overlay.length) v.materials = card.overlay.map(m => this.cards.name(m.code) ?? "#" + m.code);
     if (card.counters.size) v.counters = Object.fromEntries([...card.counters].map(([t, n]) => [this.cards.counterName(t) ?? "0x" + t.toString(16), n]));
@@ -744,9 +861,13 @@ export class DuelState {
       const zone = (list: (Card | null)[], n: number) => list.slice(0, n).map(c => c ? this.cardView(c) : null);
       return {
         lp: this.lp[p],
+        normal_summons_declared: this.normalSummons[p],
+        attacked: s.mzone.flatMap(c => c && this.attacks.has(c) ? [this.ref(c)] : []),
         hand: mine ? s.hand.map(c => this.cardView(c)) : undefined,
         hand_count: s.hand.length,
         revealed_hand: mine ? undefined : s.hand.filter(c => this.visibleCode(c)).map(c => this.cardView(c)),
+        ...(!mine && this.opponentConfirmedHand.length && s.hand.length
+          ? { confirmed_hand: this.opponentConfirmedHand.map(c => this.cards.name(c) ?? "#" + c) } : {}),
         monster_zones: zone(s.mzone, 5),
         spell_trap_zones: zone(s.szone, 5),
         field_zone: s.szone[5] ? this.cardView(s.szone[5]) : null,
