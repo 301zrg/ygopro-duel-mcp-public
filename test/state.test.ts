@@ -188,7 +188,8 @@ test("compact siding does not consume first-seen card text and full refresh rest
   sess.duel.apply(msg(41, u16(4)));
   sess["decisions"].open({ ...sideQuestion(deck, cards, () => {}), kind: "main_phase" });
   const refresh = JSON.parse(JSON.stringify(sess.state()));
-  assert.equal(refresh.board.you.extra_unchanged, true);
+  assert.equal(refresh.board, undefined);
+  assert.deepEqual(refresh.board_changes, { turn: 1, turn_player: "you", phase: "main_1" });
   sess.requestFullBoard();
   assert.deepEqual(JSON.parse(JSON.stringify(sess.state())).board.you.extra, []);
   sess["decisions"].invalidate();
@@ -196,4 +197,145 @@ test("compact siding does not consume first-seen card text and full refresh rest
   sess["decisions"].open(sideQuestion(deck, cards, () => {}));
   assert.equal(sess.state().main_types!.unknown, 1);
   assert.equal(sess["seenCodes"].has(3), false);
+});
+
+test("compact states keep deltas across turns but reset at the start of every BO3 game", async () => {
+  const { Session } = await import("../src/session.js");
+  const sess = new Session({ main: [], extra: [], side: [] }, new CardLibrary());
+  sess.compact = true;
+  sess.chainSetting = "default";
+  const start = msg(4, 0, 2, u32(8000), u32(8000), u16(40), u16(0), u16(40), u16(0));
+  const receive = (data: Buffer) => sess["receiveGame"](data);
+  receive(start);
+  receive(msg(40, 1));
+  receive(draw(0, [10]));
+  receive(move(10, [0, 2, 0, 0], [0, 0x10, 0, 1]));
+  assert.ok(sess.state().board);
+  receive(msg(40, 0));
+  receive(msg(41, u16(4)));
+  receive(draw(0, [20]));
+  const delta = sess.state();
+  assert.equal(delta.board, undefined);
+  assert.equal(delta.board_changes?.turn, 2);
+  assert.deepEqual(Object.keys(delta.board_changes!.you!), ["hand", "hand_count", "deck_count"]);
+  sess.requestFullBoard();
+  const full = JSON.parse(JSON.stringify(sess.state())).board;
+  assert.equal(full.you.graveyard.length, 1);
+  assert.equal(sess.state().board, "unchanged");
+  receive(start);
+  assert.deepEqual(JSON.parse(JSON.stringify(sess.state())).board.you.graveyard, []);
+  sess.fullBoard = true;
+  assert.ok(sess.state().board);
+});
+
+test("surrender returns the current side prompt or final result without submitting a stale choice", async () => {
+  const { Session } = await import("../src/session.js");
+  const { lobbyQuestion } = await import("../src/decisions.js");
+  const { STOC } = await import("../src/room.js");
+  const sess = new Session({ main: [], extra: [], side: [] }, new CardLibrary());
+  const previous = sess["decisions"].open(lobbyQuestion("turn")).prompt_id;
+  sess["receive"](STOC.game, msg(5, 0, 0));
+  sess["receive"](STOC.changeSide, Buffer.alloc(0));
+  const stale = await sess.submit(previous, ["go_first"], 1000, undefined, "off_this_turn");
+  assert.equal(stale.receipt.status, "stale");
+  assert.equal(stale.next?.prompt?.kind, "side_deck");
+  assert.equal(sess.decisionsMade, 0);
+  assert.equal(sess["chainOverride"], undefined);
+  await assert.rejects(sess.submit("foreign", ["keep"], 0), /foreign/);
+  const side = stale.next!.prompt!.prompt_id;
+  assert.equal(sess.state().prompt?.prompt_id, side);
+  sess["receive"](STOC.duelEnd, Buffer.alloc(0));
+  assert.equal((await sess.submit(side, ["keep"], 0)).next?.status, "ended");
+});
+
+test("Chaos Sorcerer confirms only forced GY materials, leaving alternatives and position manual", async () => {
+  const { Session } = await import("../src/session.js");
+  const sess = new Session({ main: [], extra: [], side: [] }, new CardLibrary());
+  sess.autoDelayMs = [0, 0];
+  sess.chainSetting = "default";
+  sess["seat"].controller = 0;
+  const writes: number[][] = [];
+  sess["write"] = async (_, bytes) => { writes.push([...bytes]); };
+  const receive = (data: Buffer) => sess["receiveGame"](data);
+  receive(msg(4, 0, 2, u32(8000), u32(8000), u16(40), u16(0), u16(40), u16(0)));
+  const submit = (id: string) => sess.submit(sess.state().prompt!.prompt_id, [id], 0);
+  const summon = async (code = 9596126) => {
+    receive(msg(11, 0, 0, 1, u32(code), 0, 2, 0, 0, 0, 0, 0, 0, 1, 0));
+    await submit("0");
+  };
+  const entry = (seq: number) => [...msg(u32(seq + 10), 0, 16, seq, 1)];
+  const pick = (available: number[], selected: number[]) => receive(msg(26, 0, 0, 1, 2, 2,
+    available.length, ...available.flatMap(entry), selected.length, ...selected.flatMap(entry)));
+
+  await summon();
+  pick([0, 1], []);
+  pick([1], [0]);
+  receive(msg(19, 0, u32(9596126), 5));
+  const state = sess.state();
+  assert.deepEqual(writes.slice(1), [[1, 0], [1, 0]]);
+  assert.deepEqual(state.automatic_actions?.map(a => a.choices[0].ref), ["me:grave:0", "me:grave:1"]);
+  assert.equal(state.prompt?.kind, "select_position");
+  await submit("faceup_defense");
+
+  await summon();
+  pick([0, 1, 2], []);
+  assert.equal(sess.state().prompt?.choices.length, 3);
+  await submit("1");
+  pick([2], [1]);
+  assert.equal(sess.state().automatic_actions?.[0].choices[0].ref, "me:grave:2");
+
+  await summon();
+  pick([0, 1, 2], []);
+  await submit("0");
+  pick([1, 2], [0]);
+  assert.equal(sess.state().prompt?.choices.length, 3);
+  await submit("cancel");
+  await summon(1234);
+  pick([0, 1], []);
+  assert.equal(sess.state().prompt?.kind, "select_cards_one_by_one");
+});
+
+test("full state restores BO3 context and a one-turn chain filter keeps responses and triggers", async () => {
+  const { Session } = await import("../src/session.js");
+  const sess = new Session({ main: [], extra: [], side: [] }, new CardLibrary());
+  sess.compact = true;
+  sess.chainSetting = "default";
+  sess.autoDelayMs = [0, 0];
+  sess["hostInfo"] = { mode: 1, banlist: 0, master_rule: 2, time_limit_sec: 180 };
+  sess["seat"].controller = sess["seat"].seat = 0;
+  sess["write"] = async () => {};
+  const receive = (data: Buffer) => sess["receiveGame"](data);
+  receive(msg(4, 0, 2, u32(8000), u32(8000), u16(40), u16(0), u16(40), u16(0)));
+  receive(msg(40, 0));
+  receive(msg(11, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0));
+  const initial = sess.state();
+  await sess.submit(initial.prompt!.prompt_id, ["1"], 0, undefined, "chain_only_this_turn");
+  receive(msg(40, 1));
+  const chain = (special: number, forced = 0) =>
+    msg(16, 0, 1, special, u32(0), u32(0), 0, forced, u32(97268402), 0, 2, 0, 0, u32(0));
+  receive(chain(1));
+  assert.equal(sess.state().status, "waiting");
+  receive(chain(0x7f));
+  const trigger = sess.state();
+  assert.equal(trigger.prompt?.kind, "chain");
+  assert.equal(trigger.match, undefined);
+  sess.requestFullBoard();
+  const restored = sess.state();
+  assert.equal(restored.seat, 0);
+  assert.deepEqual(restored.match, initial.match);
+  assert.equal(restored.chain_timing?.override?.targetTurn, 2);
+  assert.equal(restored.prompt?.prompt_id, trigger.prompt?.prompt_id);
+  await sess.submit(trigger.prompt!.prompt_id, ["pass"], 0);
+  receive(chain(1, 1));
+  assert.equal(sess.state().automatic_actions?.[0].answer[0], "0");
+  receive(msg(70, u32(123), 1, 4, 0, 0, 1, 4, 0, u32(0), 1));
+  receive(msg(71, 1));
+  receive(chain(0));
+  const response = sess.state().prompt!;
+  assert.equal(response.kind, "chain");
+  await sess.submit(response.prompt_id, ["pass"], 0);
+  receive(msg(74));
+  receive(msg(40, 0));
+  receive(chain(1));
+  assert.equal(sess.state().prompt?.kind, "chain");
 });

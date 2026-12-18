@@ -13,12 +13,14 @@
 | `status` | `waiting`（等房主或对方）、`decision`（轮到本席）、`ended`（本局结束）、`closed`（断线或出错，`reason` 写原因）、`unsupported` |
 | `result` | 结束时给出：`winner` 为 `self`／`opponent`／`draw`，`reason` 为胜负原因文字 |
 | `events` | 上次取状态以来发生的事，一行一事件，最多 80 行，超出时给 `events_truncated` |
-| `board`、`board_changes` | 每局第一次以及每次进入己方主要阶段 1（MCP 紧凑模式下）给局面 `board`（主要阶段刷新时 `you.extra_unchanged` 表示沿用上次额外卡组）；其余时候只给 `board_changes`，列出相对上次有变化的顶层字段（`phase`、`chain` 等）和各方字段（如 `you.hand`、`opponent.monster_zones`），墓地/除外区仅追加时发 `graveyard_added`/`banished_added`，额外卡组发 `extra_changed`；完全没变时 `board` 为 `"unchanged"`。`get_state({ full_board: true })` 重新取完整局面。入口 B 每次都给完整局面 |
+| `board`、`board_changes` | MCP 每小局首次返回完整 `board`，之后跨回合沿用 `board_changes`，列出相对上次有变化的顶层字段（`phase`、`chain` 等）和各方字段（如 `you.hand`、`opponent.monster_zones`），墓地/除外区仅追加时发 `graveyard_added`/`banished_added`，额外卡组发 `extra_changed`；完全没变时 `board` 为 `"unchanged"`。`get_state({ full_board: true })` 重新取完整局面。入口 B 每次都给完整局面 |
 | `prompt` | 当前询问，只在 `status` 为 `decision` 时出现；MCP 紧凑模式下省略非 `side_deck` 选项的重复 `code` 与通用默认 `hint`，并去重额外卡组同名怪兽的特召选项 |
 | `new_cards` | 首次出现时提供卡文。紧凑换副列表不会提前消耗卡文，可通过 `card_text` 查询 |
-| `seat`、`host_info` | 只在开局前给出；`join_room` 另附精简 `main_deck`（不含副卡组），`get_deck` 默认返回当前生效的主/额外卡组（`include_side=true` 才列副卡组） |
+| `seat`、`host_info` | 开局前和主动请求 `full_board` 时给出；`join_room` 另附精简 `main_deck`（不含副卡组），`get_deck` 默认返回当前生效的主/额外卡组（`include_side=true` 才列副卡组） |
 | `clock` | 最近一次房主报秒（未开计时则不出现；MCP 紧凑模式仅发 `seconds_left`） |
-| `match` | 只在比赛模式（BO3）房间出现：`games`、`wins`、`losses`、`draws` 为已结束的局数和战绩，`deck_changed` 表示当前用的卡组是否已换副（MCP 紧凑模式下仅在变化、开局/结束或换副时发送）。比赛模式下 `status` 只在整场结束时变为 `ended`，局间 `result` 是上一局的结果 |
+| `match` | 只在比赛模式（BO3）房间出现：`games`、`wins`、`losses`、`draws` 为已结束的局数和战绩，`deck_changed` 表示当前用的卡组是否已换副（MCP 紧凑模式下仅在变化、开局/结束、换副或主动请求 `full_board` 时发送）。比赛模式下 `status` 只在整场结束时变为 `ended`，局间 `result` 是上一局的结果 |
+
+同一 MCP 进程仍持有座位时，用 `get_state({ full_board: true, history_from_turn: 1 })` 恢复上下文。返回的 `chain_timing` 包含启动设置、基础模式和临时覆盖（含目标回合）。已换副的具体卡表可用 `get_deck({ include_side: true })` 查看。进程退出或房主断开后无法靠这个接口接管旧座位。
 
 ## 局面 `board`
 
@@ -110,7 +112,7 @@ Opponent took damage: 800 (LP 850).
 
 ## 动作与校验
 
-答案是 id 列表：`submit_decision({ prompt_id, answer: ["0", "2"] })`。工具先按引擎自己的规则在本地校验（数量、重复、祭品数、合计、宣言条件、指示物数量），不合法时直接报错并保持询问打开，模型改正后重答，不会发给房主。房主仍然拒绝时（原生 `MSG_RETRY`）重新开出同一询问，新编号上带 `retry_of`。同一询问重复提交相同答案返回原回执，不同答案报冲突。
+答案是 id 列表：`submit_decision({ prompt_id, answer: ["0", "2"] })`。工具先按引擎自己的规则在本地校验（数量、重复、祭品数、合计、宣言条件、指示物数量），不合法时直接报错并保持询问打开，模型改正后重答，不会发给房主。房主仍然拒绝时（原生 `MSG_RETRY`）重新开出同一询问，新编号上带 `retry_of`。同一询问重复提交相同答案返回原回执，不同答案报冲突。对手投降等情况可能让尚未作答的询问失效，此时返回 `stale_prompt_id` 和当前状态，旧答案不会发送。按新的 `status` 和 `prompt` 继续。其他会话的编号仍会报错。
 
 ## 卡文
 
@@ -129,9 +131,10 @@ Opponent took damage: 800 (LP 850).
 
 ## Automatic replies and waiting
 
-- The MCP automatically answers provably unique semantic choices (including single mandatory options, exact all-card selections, and small validated sum/tribute selections); standalone cancellable choices are kept manual, while an immediate single-card follow-up `select_cards` right after a model-initiated `special_summon` or `attack` (e.g. only tuner or only attack target) is auto-confirmed. Ordinary single-zone placement on your own monster or spell/trap field is automatic by default and omitted from `automatic_actions` (already recorded in `events`). Use `--select-zone` to ask for placement decisions; genuinely forced choices remain automatic. Opponent/mixed/zone-disabling choices remain manual unless forced.
+- The MCP automatically answers provably unique semantic choices (including single mandatory options, exact all-card selections, and small validated sum/tribute selections); standalone cancellable choices are kept manual, while an immediate single-card follow-up `select_cards` right after a model-initiated `special_summon` or `attack` (e.g. only tuner or only attack target) is auto-confirmed. After an explicit Chaos Sorcerer summon, a unique LIGHT/DARK pair or a sole remaining partner is confirmed automatically. Multiple alternatives and battle positions remain manual. Ordinary single-zone placement on your own monster or spell/trap field is automatic by default and omitted from `automatic_actions` (already recorded in `events`). Use `--select-zone` to ask for placement decisions; genuinely forced choices remain automatic. Opponent/mixed/zone-disabling choices remain manual unless forced.
 - `automatic_actions` reports intervening non-routine automatic answers (excluding routine chain passes and ordinary own-field single-zone placement), including selected visible cards; they also participate in first-seen card text delivery. The engine still validates every response. A rejected automatic answer is exposed as a manual retry.
-- `--chain-mode default|all|ask` controls chain timing. `ask` retains per-turn questions; fixed modes do not ask. During a duel, `submit_decision` also accepts an optional `chain_mode` override (`"default"`, `"all_this_turn"`, `"off_until_battle"`, `"off_until_end"`, `"off_this_turn"`): `"off_*"` auto-passes optional chains (never mandatory triggers) with the same `autoDelayMs` pacing until the target phase or next turn, while `"all_this_turn"` enables full timing (e.g. Draw/Standby Trap Dustshoot). Passing an override on `end_turn` / `end_phase` (or during End Phase) targets the next turn and auto-resets afterward. Local stdio waits up to 45 seconds by default (`--wait-ms 1000..90000`); configure the client timeout above this value. Ordinary opponent actions do not wake the model, only an actionable prompt, end/disconnect or wait timeout. HTTP clients may need a shorter timeout.
+- Opt in to `chain_only_this_turn` to pass optional chain openers, including summon and attack windows. Responses to an existing chain, trigger selection and mandatory effects stay available. Tracking errors restore full timing for this mode.
+- `--chain-mode default|all|ask` controls chain timing. `ask` retains per-turn questions; fixed modes do not ask. During a duel, `submit_decision` also accepts an optional `chain_mode` override (`"default"`, `"all_this_turn"`, `"chain_only_this_turn"`, `"off_until_battle"`, `"off_until_end"`, `"off_this_turn"`): `"off_*"` auto-passes optional chains (never mandatory triggers) with the same `autoDelayMs` pacing until the target phase or next turn, while `"all_this_turn"` enables full timing (e.g. Draw/Standby Trap Dustshoot). Passing an override on `end_turn` / `end_phase` (or during End Phase) targets the next turn and auto-resets afterward. Local stdio waits up to 45 seconds by default (`--wait-ms 1000..90000`); configure the client timeout above this value. Ordinary opponent actions do not wake the model, only an actionable prompt, end/disconnect or wait timeout. HTTP clients may need a shorter timeout.
 
 ## 低开销状态提示
 

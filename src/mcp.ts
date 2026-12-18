@@ -46,7 +46,7 @@ function failure(error: unknown) {
 // The wait ends the moment a decision arrives; the configured timeout never slows play.
 const WAIT_MS = Number(values["wait-ms"]);
 if (!Number.isInteger(WAIT_MS) || WAIT_MS < 1000 || WAIT_MS > 90000) throw new Error("--wait-ms must be 1000-90000");
-const mcp = new McpServer({ name: "ygopro-duel-mcp", version: "0.3.0" }, {
+const mcp = new McpServer({ name: "ygopro-duel-mcp", version: "0.4.0" }, {
   instructions: "OCG 2011-03 MR2: first player draws, no ignition priority, one shared field spell. Decide manually without scripts or asking between moves. Trust legal choices. Join once, wait if waiting, submit for each decision through BO3 siding until ended, then leave. Apply board_changes and events to the last board. Restore lost context with get_state(full_board=true).",
 });
 
@@ -86,7 +86,7 @@ mcp.registerTool("join_room", {
   try {
     const joined = await next.join({ ...resolveRoom({ port, host, room }), name }, extra.signal);
     return result({ ...joined, guide: [
-      "Refs are me/op:zone:zero-based index, :m1 is Xyz material. graveyard_added/banished_added append, extra_changed replaces counts (0 removes). Unchanged extra may be omitted on Main 1 refreshes.",
+      "Refs are me/op:zone:zero-based index, :m1 is Xyz material. graveyard_added/banished_added append, extra_changed replaces counts (0 removes). Deltas continue across turns. Use get_state(full_board=true) to resync.",
       "Submit choice IDs: one, some (min..max), order (all), card_code (code or exact name), or cancel_id alone. Accepted submissions return the next state. Only ended ends a match.",
       "Use card_text for missing texts, including during siding. Normal placement and forced answers are automatic. Turn overrides on end_turn/end_phase apply to the next turn."
     ], main_deck: zoneSummary(deck.main) });
@@ -95,7 +95,7 @@ mcp.registerTool("join_room", {
 });
 
 mcp.registerTool("get_state", {
-  description: "Read this seat's new events and current prompt without waiting. full_board=true returns the whole board (both fields, graveyards, banished, your hand and Extra Deck) instead of only what changed. history_from_turn=N also returns this game's event log from turn N on, to recall what was played, revealed or searched.",
+  description: "Read this seat's new events and current prompt without waiting. full_board=true returns the whole board (both fields, graveyards, banished, your hand and Extra Deck) plus seat, match score and chain timing for this live session. history_from_turn=N also returns this game's event log from turn N on, to recall what was played, revealed or searched.",
   inputSchema: {
     synchro_level: z.number().int().min(2).max(12).optional().describe("Show level sums for one Tuner plus non-Tuners on your field. Arithmetic only."),
     full_board: z.boolean().default(false),
@@ -116,18 +116,19 @@ mcp.registerTool("wait_decision", {
 }, async (_args, extra) => { try { return result(await active().wait(WAIT_MS, extra.signal)); } catch (e) { return failure(e); } });
 
 mcp.registerTool("submit_decision", {
-  description: "Answer the current prompt with a list of choice ids (see prompt.answer for the shape). Returns the next state directly when accepted.",
+  description: "Answer the current prompt with a list of choice ids (see prompt.answer for the shape). Returns the next state. stale_prompt_id means the host moved on and the answer was not sent.",
   inputSchema: {
     prompt_id: z.string(),
-    answer: z.union([z.array(z.string()), z.string()]).describe("Choice ids, e.g. [\"3\"] or [\"0\",\"2\"]; or a card code/name for declare_card."),
-    chain_mode: z.enum(["default", "all_this_turn", "off_until_battle", "off_until_end", "off_this_turn"]).optional()
-      .describe("Optional chain timing override: 'all_this_turn' asks every timing (e.g. Draw/Standby Trap Dustshoot); 'off_until_battle'/'off_until_end'/'off_this_turn' auto-passes optional chains (never mandatory triggers) until that phase or next turn. Setting on end_turn/end_phase targets the next turn."),
+    // SELECT_COUNTER carries a uint16 total and accepts one id per counter.
+    answer: z.union([z.array(z.string()).max(0xffff), z.string()]).describe("Choice ids, e.g. [\"3\"] or [\"0\",\"2\"]; or a card code/name for declare_card."),
+    chain_mode: z.enum(["default", "all_this_turn", "chain_only_this_turn", "off_until_battle", "off_until_end", "off_this_turn"]).optional()
+      .describe("'chain_only_this_turn' skips optional openers (including summon and attack windows), keeping responses and trigger choices. 'all_this_turn' asks every timing. 'off_until_battle'/'off_until_end'/'off_this_turn' auto-passes optional chains (never mandatory triggers) until that phase or next turn. Setting on end_turn/end_phase targets the next turn."),
   },
 }, async ({ prompt_id, answer, chain_mode }, extra) => {
   try {
     const list = (Array.isArray(answer) ? answer : [answer]).map(String);
     const res = await active().submit(prompt_id, list, WAIT_MS, extra.signal, chain_mode);
-    return result(res.receipt.status === "sent" && res.next ? res.next : res);
+    return result(res.next ?? res);
   } catch (e) {
     if (isAnswerError(e)) return failure("Not a legal answer: " + (e as Error).message + ". The prompt is still open; answer again.");
     return failure(e);

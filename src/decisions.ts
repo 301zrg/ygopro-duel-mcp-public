@@ -72,7 +72,7 @@ export function lobbyQuestion(kind: "turn" | "hand"): Question {
 
 export interface Ctx { state: DuelState; cards: CardLibrary; self: number; hint?: string; timing?: string;
   /** "default" skips specount=0 chain prompts; "off" skips all optional chain prompts; "all" asks every non-empty chain prompt. */
-  chainMode?: "all" | "default" | "off" }
+  chainMode?: "all" | "default" | "off" | "chain_only" }
 
 /** Packet number of questions the tool answers itself; nothing is sent to the host. */
 export const LOCAL_PACKET = -1;
@@ -287,7 +287,10 @@ export function coreQuestion(data: Buffer, ctx: Ctx): Question | undefined {
         hint: [ctx.timing, ctx.hint ?? (forced ? "A mandatory effect must be put on the chain." : "Respond with a chain, or pass.")].filter(Boolean).join(" "),
         encode: a => int32(one(a, { choices, cancel_id: cancel })) };
       // 0x7f marks a choice among triggers, which is always asked unless chainMode is "off" (non-forced).
-      if (!count || (!forced && (ctx.chainMode === "off" || (ctx.chainMode === "default" && specount === 0)))) q.auto = ["pass"];
+      const skip = ctx.chainMode === "off"
+        || (ctx.chainMode === "default" && specount === 0)
+        || (ctx.chainMode === "chain_only" && specount !== 0x7f && !state.chain.length);
+      if (!count || (!forced && skip)) q.auto = ["pass"];
       return q;
     }
     case MSG.SELECT_PLACE: case MSG.SELECT_DISFIELD: {
@@ -506,6 +509,9 @@ export class Decisions {
   private current?: { id: string; question: Question; retryOf?: string };
   private previous?: { receipt: Receipt; question: Question };
   private receipts = new Map<string, Receipt>();
+  private invalidated = new Set<string>();
+
+  wasInvalidated(id: string) { return this.invalidated.has(id); }
 
   view() {
     if (!this.current || this.current.question.auto) return undefined;
@@ -518,12 +524,15 @@ export class Decisions {
   get question() { return this.current?.question; }
 
   open(question: Question, retryOf?: string) {
-    this.previous = undefined;
+    this.invalidate();
     this.current = { id: this.prefix + "-" + ++this.serial, question, retryOf };
     return { ...this.view(), prompt_id: this.current.id };
   }
 
-  invalidate() { this.current = this.previous = undefined; }
+  invalidate() {
+    if (this.current && !this.current.question.auto) this.invalidated.add(this.current.id);
+    this.current = this.previous = undefined;
+  }
 
   disconnected() {
     if (this.previous && ["pending", "sent"].includes(this.previous.receipt.status)) this.previous.receipt.status = "unknown";

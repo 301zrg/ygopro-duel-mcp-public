@@ -13,8 +13,8 @@ const QUESTIONS = new Set<number>([MSG.SELECT_BATTLECMD, MSG.SELECT_IDLECMD, MSG
 const MAX_EVENTS = 80;
 
 export interface JoinOptions { port: number; name: string; host?: string; room?: string; }
-export type ChainOverrideMode = "default" | "all_this_turn" | "off_until_battle" | "off_until_end" | "off_this_turn";
-interface ChainOverride { mode: "all" | "off"; until: "turn" | "battle" | "end"; targetTurn: number; }
+export type ChainOverrideMode = "default" | "all_this_turn" | "chain_only_this_turn" | "off_until_battle" | "off_until_end" | "off_this_turn";
+interface ChainOverride { mode: "all" | "off" | "chain_only"; until: "turn" | "battle" | "end"; targetTurn: number; }
 const BATTLE_OR_END = new Set(["battle_start", "battle_step", "damage", "damage_calculation", "battle", "end"]);
 
 export class Session {
@@ -45,12 +45,11 @@ export class Session {
   private automaticActions: { kind: string; hint?: string; answer: string[]; choices: import("./decisions.js").Choice[] }[] = [];
   /** Give the whole board every time (stateless callers such as auto-play); otherwise only what changed. */
   fullBoard = false;
-  /** Compact MCP output: strip redundant codes/hints, omit unchanged match, and refresh full board each own Main Phase 1. */
+  /** Compact MCP output: strip redundant codes/hints and omit unchanged match data. */
   compact = false;
   private wantFull = false;
-  private lastFullBoardTurn = 0;
   private lastMatchKey?: string;
-  private autoConfirmNextSelect = false;
+  private followUp?: "single" | "chaos_pair" | "chaos_partner";
   decisionsMade = 0;
 
   /** Set when board tracking failed; prompts still come straight from the host. */
@@ -164,18 +163,18 @@ export class Session {
   private receiveGame(data: Buffer) {
     const msg = data.readUInt8();
     if (msg === MSG.RETRY) {
+      this.followUp = undefined;
       this.decisions.retry();
       return;
     }
     if (!QUESTIONS.has(msg)) {
-      if (msg === MSG.START || msg === MSG.WIN) { this.decisions.invalidate(); this.autoConfirmNextSelect = false; this.chainOverride = undefined; }
+      if (msg === MSG.START || msg === MSG.WIN) { this.decisions.invalidate(); this.followUp = undefined; this.chainOverride = undefined; }
       if (msg === MSG.START) {
         this.clock = null; this.boardWarning = undefined; this.held = undefined;
         this.askChainMode = false; this.chainMode = this.chainSetting === "default" ? "default" : "all";
-        this.lastView = undefined; this.lastFullBoardTurn = 0;
+        this.lastView = undefined;
       }
-      if (msg === MSG.NEW_TURN) this.autoConfirmNextSelect = false;
-      if (msg === MSG.NEW_PHASE) this.autoConfirmNextSelect = false;
+      if (msg === MSG.NEW_TURN || msg === MSG.NEW_PHASE) this.followUp = undefined;
       try {
         this.duel.apply(data);
         if (msg === MSG.NEW_TURN) {
@@ -216,12 +215,28 @@ export class Session {
     this.duel.selectHint = 0;
     const effectiveChainMode = this.chainOverride && this.duel.turn === this.chainOverride.targetTurn
       ? this.chainOverride.mode : this.chainMode;
-    const question = coreQuestion(data, { state: this.duel, cards: this.cards, self, hint, timing: this.duel.timing, chainMode: effectiveChainMode });
+    const question = coreQuestion(data, { state: this.duel, cards: this.cards, self, hint, timing: this.duel.timing,
+      chainMode: this.boardWarning && effectiveChainMode === "chain_only" ? "all" : effectiveChainMode });
     this.duel.timing = undefined;
     if (!question) throw new Error("unhandled 706 decision " + data[0]);
-    const allowCancelableSingle = this.autoConfirmNextSelect;
-    this.autoConfirmNextSelect = false;
-    question.auto = automaticAnswer(question, this.autoPlace, allowCancelableSingle);
+    const followUp = this.followUp;
+    this.followUp = undefined;
+    question.auto = automaticAnswer(question, this.autoPlace, followUp === "single");
+    // Chaos Sorcerer banishes an unordered LIGHT/DARK pair. Other stepwise
+    // selections can reveal new options depending on which card is chosen first.
+    if ((followUp === "chaos_pair" || followUp === "chaos_partner")
+      && question.kind === "select_cards_one_by_one" && question.cancel_id === "cancel"
+      && question.min === 2 && question.max === 2
+      && question.choices.every(c => c.ref?.startsWith("me:grave:"))) {
+      const remaining = question.choices.filter(c => c.action === "select");
+      const selected = question.choices.length - remaining.length;
+      if (followUp === "chaos_pair" && selected === 0 && remaining.length >= 2) {
+        this.followUp = "chaos_partner";
+        if (remaining.length === 2) question.auto = [remaining[0].id];
+      } else if (followUp === "chaos_partner" && selected === 1 && remaining.length === 1) {
+        question.auto = [remaining[0].id];
+      }
+    }
     const prompt = this.decisions.open(question);
     if (question.auto) {
       // Like the 706 client's "wait for chain" option: pass after a short random pause, so an opponent
@@ -271,20 +286,13 @@ export class Session {
     const prompt = this.decisions.view();
     const status = prompt ? "decision" : this.status;
     const started = this.duel.self !== undefined;
+    const resync = this.wantFull;
     const fullBoard = started ? this.duel.view() : undefined;
-    // Periodically send a fresh full board at the start of each of your own Main Phase 1s to prevent drift.
-    const periodicFull = this.compact && !this.fullBoard && started
-      && this.duel.turnPlayer === this.duel.self && this.duel.phase === "main_1"
-      && this.duel.turn > this.lastFullBoardTurn && prompt?.kind === "main_phase";
     // After the first full board, give only the parts that changed since the last state this seat was given.
     let board: unknown, boardChanges: Record<string, unknown> | undefined;
     if (fullBoard) {
-      if (this.fullBoard || this.wantFull || !this.lastView || periodicFull) {
-        const sameExtra = periodicFull && !this.wantFull && this.lastView
-          && JSON.stringify((this.lastView.you as { extra?: unknown }).extra) === JSON.stringify(fullBoard.you.extra);
-        board = sameExtra ? { ...fullBoard, you: { ...fullBoard.you, extra: undefined, extra_unchanged: true } } : fullBoard;
-        if (this.duel.turnPlayer === this.duel.self && this.duel.phase === "main_1") this.lastFullBoardTurn = this.duel.turn;
-      } else board = (boardChanges = diffView(this.lastView, fullBoard)) ? undefined : "unchanged";
+      if (this.fullBoard || this.wantFull || !this.lastView) board = fullBoard;
+      else if (!(boardChanges = diffView(this.lastView, fullBoard))) board = "unchanged";
       this.lastView = fullBoard;
       this.wantFull = false;
     }
@@ -300,7 +308,7 @@ export class Session {
     let includeMatch = !!matchObj;
     if (matchObj && this.compact) {
       const key = JSON.stringify(matchObj);
-      includeMatch = key !== this.lastMatchKey || !started || !!result || prompt?.kind === "side_deck" || status === "ended";
+      includeMatch = resync || key !== this.lastMatchKey || !started || !!result || prompt?.kind === "side_deck" || status === "ended";
       this.lastMatchKey = key;
     }
     const outBoard = this.compact && board && typeof board === "object" ? stripCodes(board) : board;
@@ -312,7 +320,8 @@ export class Session {
       status, ...(this.reason ? { reason: this.reason } : {}),
       ...(result ? { result } : {}),
       ...(includeMatch ? { match: matchObj } : {}),
-      ...(started ? {} : { seat: this.seat.seat ?? null, host_info: this.hostInfo }),
+      ...(!started || resync ? { seat: this.seat.seat ?? null, host_info: this.hostInfo } : {}),
+      ...(resync ? { chain_timing: { setting: this.chainSetting, base: this.chainMode, override: this.chainOverride ?? null } } : {}),
       ...(outClock ? { clock: outClock } : {}),
       ...(fresh.length > MAX_EVENTS ? { events_truncated: fresh.length - MAX_EVENTS } : {}),
       events, ...(outBoard !== undefined ? { board: outBoard } : {}), ...(outBoardChanges ? { board_changes: outBoardChanges } : {}), prompt: outPrompt, ...(this.boardWarning ? { board_warning: this.boardWarning } : {}),
@@ -366,31 +375,41 @@ export class Session {
     const nextTurn = chosenAction === "end_turn" || chosenAction === "end_phase" || this.duel.phase === "end";
     const targetTurn = this.duel.turn + (nextTurn ? 1 : 0);
     if (mode === "all_this_turn") this.chainOverride = { mode: "all", until: "turn", targetTurn };
+    else if (mode === "chain_only_this_turn") this.chainOverride = { mode: "chain_only", until: "turn", targetTurn };
     else if (mode === "off_this_turn") this.chainOverride = { mode: "off", until: "turn", targetTurn };
     else if (mode === "off_until_battle") this.chainOverride = { mode: "off", until: "battle", targetTurn };
     else if (mode === "off_until_end") this.chainOverride = { mode: "off", until: "end", targetTurn };
   }
 
   async submit(id: string, answer: string[], waitMs: number, signal?: AbortSignal, chainMode?: ChainOverrideMode) {
+    // A surrender can invalidate an unanswered prompt while the client is thinking.
+    if (this.decisions.wasInvalidated(id)) {
+      return { receipt: { prompt_id: id, answer, status: "stale" as const },
+        next: { ...this.state(), stale_prompt_id: id } };
+    }
     const curQ = this.decisions.question;
     const fresh = this.decisions.view()?.prompt_id === id;
-    const chosenAction = fresh && curQ && (curQ.kind === "main_phase" || curQ.kind === "battle_phase") && answer.length === 1
-      ? curQ.choices.find(c => c.id === answer[0])?.action : undefined;
+    const chosen = fresh && curQ && (curQ.kind === "main_phase" || curQ.kind === "battle_phase") && answer.length === 1
+      ? curQ.choices.find(c => c.id === answer[0]) : undefined;
+    const chosenAction = chosen?.action;
+    const prevFollowUp = this.followUp;
     const prevOverride = this.chainOverride;
     const prevMode = this.chainMode;
     if (fresh) this.applyChainOverride(chainMode, chosenAction);
-    if (chosenAction === "special_summon" || chosenAction === "attack") this.autoConfirmNextSelect = true;
+    if (chosenAction === "special_summon") this.followUp = chosen?.code === 9596126 ? "chaos_pair" : "single";
+    else if (chosenAction === "attack") this.followUp = "single";
+    else if (fresh && answer[0] === "cancel") this.followUp = undefined;
     let receipt;
     try {
       receipt = await this.decisions.submit(id, answer, this.write);
     } catch (e) {
-      this.autoConfirmNextSelect = false;
+      this.followUp = prevFollowUp;
       this.chainOverride = prevOverride;
       this.chainMode = prevMode;
       throw e;
     }
     if (fresh) this.decisionsMade++;
-    if (receipt.status === "unknown") { this.autoConfirmNextSelect = false; this.close("response delivery unknown"); }
+    if (receipt.status === "unknown") { this.followUp = undefined; this.close("response delivery unknown"); }
     return { receipt, next: fresh && waitMs && receipt.status === "sent" ? await this.wait(waitMs, signal) : undefined };
   }
 
